@@ -79,6 +79,10 @@ export interface EditTextOp {
   afterCharId: string | null;
   insert?: string;
   deleteCount?: number;
+  /** Exact character keys deleted from the author's view. */
+  deleteIds?: readonly string[];
+  /** Replace the whole string (used for whole-string edits and undo). */
+  replace?: boolean;
 }
 
 export type Op = SetPropOp | CreateObjectOp | DeleteObjectOp | InsertZOrderOp | EditTextOp;

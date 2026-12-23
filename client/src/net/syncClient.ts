@@ -1,4 +1,5 @@
 import {
+  compareHlc,
   createHlc,
   parseServerMessage,
   receiveHlc,
@@ -12,6 +13,7 @@ import {
   type RoomRole,
   type SceneObject,
 } from '@syncanvas/shared';
+import type { OutboxStore, StoredOutboxEntry } from './outbox';
 
 /**
  * How the editor is currently connected to the gateway.
@@ -41,12 +43,22 @@ export interface SyncClientOptions {
   token: string;
   /** Signed share link, when the user does not have a membership yet. */
   invite?: string;
+  /** Signed-in user id, so offline edits carry the server-assigned actor id. */
+  userId?: string;
+  /** Durable outbox; when absent the outbox lives only in memory. */
+  outbox?: OutboxStore;
+  /** Key scoping this client's outbox rows (server + room + user). */
+  outboxScope?: string;
   /** Injected in tests; defaults to the browser's WebSocket. */
   createSocket?: (url: string) => WebSocket;
   onConnection?: (state: ConnectionState) => void;
   onState?: (payload: { objects: SceneObject[]; snapshotSeq: number }) => void;
   /** Broadcast operations, with the stamps the CRDT merge needs. */
   onOps?: (envelopes: OpEnvelope[], meta: OpsMeta) => void;
+  /** Locally queued envelopes (hydrated or still unacknowledged) to apply optimistically. */
+  onHydrate?: (envelopes: OpEnvelope[]) => void;
+  /** Operations the gateway refused, so the author can roll them back. */
+  onRejected?: (envelopes: OpEnvelope[]) => void;
   onPeers?: (peers: PeerPresence[]) => void;
   /** The gateway accepted the join and told us our role. */
   onJoined?: (info: JoinedInfo) => void;
@@ -81,6 +93,7 @@ interface OutboxEntry {
   undoable: boolean;
   /** True once the operation has been handed to the gateway. */
   sent: boolean;
+  queuedAt: number;
 }
 
 interface PresenceState {
@@ -92,10 +105,11 @@ interface PresenceState {
  * The client half of the sync protocol.
  *
  * The gateway relays and sequences batches; the merge itself is the CRDT that
- * every replica runs (see `shared/src/crdt/`). This client still does **not**
- * apply its own operations optimistically — it waits for the server to echo
- * the envelopes back, so that its scene is always a prefix of the replicated
- * document and the undo stack has a single source of truth.
+ * every replica runs (see `shared/src/crdt/`). Local edits are applied
+ * optimistically with the exact envelopes that are queued in the outbox, so
+ * the author sees them immediately even offline, and the gateway's echo is an
+ * idempotent no-op. Unacknowledged envelopes are persisted in IndexedDB so a
+ * page reload can replay them.
  *
  * Cursor updates are ephemeral: they are coalesced to ~25 Hz here, and the
  * server only ever gossips them to the room. They never enter the operation
@@ -111,7 +125,7 @@ export class SyncClient {
   private gapTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
   private clock: HlcTimestamp;
-  private userId: string | null = null;
+  private userId: string | null;
   private sessionId: string | null = null;
   private role: RoomRole | null = null;
   /** The last sequence number this client has applied. */
@@ -126,14 +140,60 @@ export class SyncClient {
   private needsResync = false;
   private awaitingResync = false;
   private joined = false;
+  private hydrated = false;
   private lastCursor: Point | null = null;
   private pendingPresence: PresenceState | null = null;
   private lastPresenceKey = '';
   private lastPresenceAt = 0;
+  private readonly scope: string;
 
   constructor(options: SyncClientOptions) {
     this.options = options;
-    this.clock = createHlc('local');
+    this.userId = options.userId ?? null;
+    this.clock = createHlc(this.userId ?? 'local');
+    try {
+      const parsed = new URL(options.url);
+      parsed.protocol = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+      this.scope =
+        options.outboxScope ?? `${parsed.origin}|${options.roomId}|${this.userId ?? 'local'}`;
+    } catch {
+      this.scope =
+        options.outboxScope ?? `${options.url}|${options.roomId}|${this.userId ?? 'local'}`;
+    }
+  }
+
+  /**
+   * Loads unacknowledged operations from the durable outbox.
+   *
+   * Must be awaited before the first `sendOps`/`connect`, so offline edits keep
+   * their order and are applied to the store before new ones are stamped.
+   */
+  async hydrate(): Promise<void> {
+    if (this.hydrated) return;
+    this.hydrated = true;
+    const store = this.options.outbox;
+    if (!store) return;
+    try {
+      const rows = await store.load(this.scope);
+      rows.sort((a, b) => compareHlc(a.envelope.hlc, b.envelope.hlc) || a.queuedAt - b.queuedAt);
+      for (const row of rows) {
+        if (this.outbox.has(row.id)) continue;
+        this.outbox.set(row.id, {
+          envelope: row.envelope,
+          undoable: row.undoable,
+          sent: false,
+          queuedAt: row.queuedAt,
+        });
+        if (row.undoable) this.undoableIds.add(row.id);
+        this.clock = receiveHlc(this.clock, row.envelope.hlc);
+      }
+      if (rows.length > 0) {
+        this.options.onHydrate?.(rows.map((row) => row.envelope));
+      }
+    } catch {
+      // A broken outbox must not prevent the editor from starting.
+      this.options.onError?.('Could not restore offline edits from this browser.');
+    }
   }
 
   /** Opens the connection. Safe to call more than once. */
@@ -181,7 +241,7 @@ export class SyncClient {
     };
   }
 
-  /** Closes the connection for good. */
+  /** Closes the connection for good, keeping any unacknowledged outbox rows. */
   close(): void {
     this.closed = true;
     this.clearTimers();
@@ -192,25 +252,27 @@ export class SyncClient {
   }
 
   /**
-   * Sends local operations to the gateway.
-   *
-   * The operations are *not* applied locally — they come back in the
-   * gateway's order and are applied then. If the connection is down the
-   * operations stay in the outbox and are re-sent on reconnect.
+   * Stamps and queues local operations, returning the exact envelopes so the
+   * store can apply them optimistically. The gateway's later echo is an
+   * idempotent no-op on the CRDT.
    */
-  sendOps(ops: readonly Op[], meta: { undoable: boolean }): void {
-    if (ops.length === 0) return;
+  sendOps(ops: readonly Op[], meta: { undoable: boolean }): OpEnvelope[] {
+    if (ops.length === 0) return [];
     if (this.role === 'viewer') {
       this.options.onError?.('Viewers cannot edit this room.');
-      return;
+      return [];
     }
     const actorId = this.userId ?? 'local';
     const envelopes = ops.map((op) => this.createEnvelope(op, actorId));
     for (const envelope of envelopes) {
-      this.outbox.set(envelope.id, { envelope, undoable: meta.undoable, sent: false });
+      const queuedAt = Date.now();
+      const entry: OutboxEntry = { envelope, undoable: meta.undoable, sent: false, queuedAt };
+      this.outbox.set(envelope.id, entry);
       if (meta.undoable) this.undoableIds.add(envelope.id);
+      this.persistPut(entry);
     }
     this.flushOutbox();
+    return envelopes;
   }
 
   /**
@@ -237,6 +299,30 @@ export class SyncClient {
     };
   }
 
+  private persist(entry: OutboxEntry): StoredOutboxEntry {
+    return {
+      id: entry.envelope.id,
+      scope: this.scope,
+      envelope: entry.envelope,
+      undoable: entry.undoable,
+      sent: entry.sent,
+      queuedAt: entry.queuedAt,
+    };
+  }
+
+  private persistPut(entry: OutboxEntry): void {
+    void this.options.outbox?.put(this.persist(entry)).catch(() => {
+      this.options.onError?.('Could not save an offline edit in this browser.');
+    });
+  }
+
+  private persistDelete(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    void this.options.outbox?.delete(ids).catch(() => {
+      this.options.onError?.('Could not clear acknowledged offline edits.');
+    });
+  }
+
   private setConnection(state: ConnectionState): void {
     this.options.onConnection?.(state);
   }
@@ -252,6 +338,10 @@ export class SyncClient {
     const entries = [...this.outbox.values()].filter((entry) => !entry.sent);
     if (entries.length === 0) return;
     for (const entry of entries) entry.sent = true;
+    void this.options.outbox?.markSent(
+      entries.map((entry) => entry.envelope.id),
+      true,
+    );
     this.send({
       t: 'ops',
       roomId: this.options.roomId,
@@ -377,7 +467,7 @@ export class SyncClient {
       case 'welcome': {
         this.userId = message.userId;
         this.sessionId = message.sessionId;
-        this.clock = createHlc(message.userId);
+        this.clock = receiveHlc(createHlc(message.userId), this.clock);
         this.send({ t: 'join', roomId: this.options.roomId, invite: this.options.invite });
         return;
       }
@@ -405,6 +495,9 @@ export class SyncClient {
           objects: message.objects,
           snapshotSeq: message.snapshotSeq,
         });
+        if (this.outbox.size > 0) {
+          this.options.onHydrate?.([...this.outbox.values()].map((entry) => entry.envelope));
+        }
         this.drain();
         if (this.needsResync) {
           this.needsResync = false;
@@ -428,10 +521,12 @@ export class SyncClient {
           this.outbox.delete(id);
           this.undoableIds.delete(id);
         }
+        this.persistDelete(message.opIds);
         if (this.awaitingResync) {
           this.awaitingResync = false;
           // Whatever the gateway did not have is sent again.
           for (const entry of this.outbox.values()) entry.sent = false;
+          void this.options.outbox?.markSent([...this.outbox.keys()], false);
           this.flushOutbox();
         }
         return;
@@ -452,12 +547,17 @@ export class SyncClient {
           return;
         }
         if (message.code === 'forbidden' && message.opIds) {
-          // A rejected batch is not retried; dropping it here also clears the
+          // A rejected batch is not retried; rolling it back also clears the
           // "undoable" flag so a later undo cannot resurrect a stale gesture.
+          const rejected: OpEnvelope[] = [];
           for (const id of message.opIds) {
+            const entry = this.outbox.get(id);
+            if (entry) rejected.push(entry.envelope);
             this.outbox.delete(id);
             this.undoableIds.delete(id);
           }
+          this.persistDelete(message.opIds);
+          if (rejected.length > 0) this.options.onRejected?.(rejected);
         }
         this.options.onError?.(message.message);
         return;

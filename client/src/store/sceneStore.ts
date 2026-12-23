@@ -7,10 +7,12 @@ import {
   createSceneObject,
   getObjectsInOrder,
   invertOp,
+  diffTextOps,
   mergeEnvelopes,
   moveObject,
   resizeObject,
   rotateObject,
+  textCharsOf,
   tickHlc,
   toSceneState,
   type HlcTimestamp,
@@ -48,10 +50,11 @@ export interface SessionIdentity {
  * Where local operations go.
  *
  * `null` means "apply them here and now" — the single-user behaviour of
- * stage 1. When the gateway is connected the store hands the operations to
- * the sync client instead, and they come back in the gateway's order.
+ * stage 1. When the gateway is connected the sync client returns the exact
+ * stamped envelopes it queued, so the store applies them optimistically
+ * before the gateway's echo arrives.
  */
-export type OpSender = (ops: Op[], meta: { undoable: boolean }) => void;
+export type OpSender = (ops: Op[], meta: { undoable: boolean }) => OpEnvelope[];
 
 /**
  * Where ephemeral cursor/selection updates go. `null` in local mode.
@@ -95,6 +98,7 @@ export type EditableProps = Partial<Pick<SceneObject, MutableProp>>;
 
 /** One undoable step: the operations and the operations that undo them. */
 export interface UndoEntry {
+  ids: string[];
   ops: Op[];
   inverses: Op[];
 }
@@ -104,6 +108,10 @@ export interface SceneStore {
   scene: SceneState;
   /** The replicated document — the CRDT state behind the scene. */
   doc: SceneDoc;
+  /** Last authoritative server baseline, used to roll back rejected edits. */
+  baseDoc: SceneDoc;
+  /** Locally applied envelopes that have not been confirmed by the gateway. */
+  optimistic: ReadonlyMap<string, OpEnvelope>;
   selection: string[];
   tool: Tool;
   /** The gesture currently in progress, if any. */
@@ -142,6 +150,10 @@ export interface SceneStore {
   dispatch: (ops: Op[]) => void;
   /** Merges the operations the gateway broadcast, with their CRDT stamps. */
   applyServerOps: (envelopes: OpEnvelope[], meta: { mine: boolean; undoable: boolean }) => void;
+  /** Applies locally queued envelopes (hydrated from the outbox or after a resync). */
+  applyHydratedOps: (envelopes: OpEnvelope[]) => void;
+  /** Rolls back envelopes the gateway refused. */
+  rejectOps: (envelopes: OpEnvelope[]) => void;
   setTool: (tool: Tool) => void;
   setSelection: (ids: string[]) => void;
   toggleSelection: (id: string) => void;
@@ -160,6 +172,8 @@ export interface SceneStore {
 
   createObject: (type: SceneObjectType, point: Point) => void;
   updateObject: (id: string, changes: EditableProps) => void;
+  /** Edits a text object through character-level RGA operations. */
+  updateText: (id: string, text: string) => void;
   deleteSelected: () => void;
   reorderSelection: (action: 'front' | 'forward' | 'backward' | 'back') => void;
   loadScene: (objects: SceneObject[]) => void;
@@ -268,6 +282,8 @@ const initialDoc = createDoc(createInitialScene());
 export const useSceneStore = create<SceneStore>((set, get) => ({
   scene: toSceneState(initialDoc),
   doc: initialDoc,
+  baseDoc: initialDoc,
+  optimistic: new Map(),
   selection: [],
   tool: 'select',
   interaction: null,
@@ -291,47 +307,59 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     if (ops.length === 0) return;
     if (!canEdit(get())) return;
     const sender = get().opSender;
-    if (sender) {
-      // Connected: the operation is stamped, sent, and merged when the
-      // gateway echoes it back — the same path as everybody else's edits.
-      sender(ops, { undoable: true });
-      return;
-    }
-    const envelopes = stampLocal(ops);
+    const envelopes = sender ? sender(ops, { undoable: true }) : stampLocal(ops);
+    if (envelopes.length === 0) return;
+    const ids = envelopes.map((envelope) => envelope.id);
     set((state) => {
       const doc = mergeEnvelopes(state.doc, envelopes);
+      const optimistic = new Map(state.optimistic);
+      for (const envelope of envelopes) optimistic.set(envelope.id, envelope);
+      // The inverses are computed against the state *before* the operations
+      // were applied — that is the only state they can undo.
       return {
         doc,
         scene: toSceneState(doc),
-        // The inverses are computed against the state *before* the operations
-        // were applied — that is the only state they can undo.
-        undoStack: [...state.undoStack, { ops, inverses: invertGroup(state.scene, ops) }],
+        optimistic,
+        undoStack: [...state.undoStack, { ids, ops, inverses: invertGroup(state.scene, ops) }],
         redoStack: [],
       };
     });
   },
 
-  applyServerOps: (envelopes, meta) => {
+  applyServerOps: (envelopes) => {
     if (envelopes.length === 0) return;
-    const ops = envelopes.map((envelope) => envelope.op);
     set((state) => {
       const doc = mergeEnvelopes(state.doc, envelopes);
-      const scene = toSceneState(doc);
-      if (!meta.mine) {
-        // Somebody else's edit: it changes the scene but it is not part of
-        // this user's history and cannot be undone by them.
-        return { doc, scene };
-      }
-      if (!meta.undoable) {
-        // The confirmation of an undo or a redo: the stacks were already
-        // updated when the action was triggered.
-        return { doc, scene };
-      }
+      const optimistic = new Map(state.optimistic);
+      for (const envelope of envelopes) optimistic.delete(envelope.id);
+      return { doc, scene: toSceneState(doc), optimistic };
+    });
+  },
+
+  applyHydratedOps: (envelopes) => {
+    if (envelopes.length === 0) return;
+    set((state) => {
+      const doc = mergeEnvelopes(state.doc, envelopes);
+      const optimistic = new Map(state.optimistic);
+      for (const envelope of envelopes) optimistic.set(envelope.id, envelope);
+      return { doc, scene: toSceneState(doc), optimistic };
+    });
+  },
+
+  rejectOps: (envelopes) => {
+    if (envelopes.length === 0) return;
+    const rejected = new Set(envelopes.map((envelope) => envelope.id));
+    set((state) => {
+      const optimistic = new Map(state.optimistic);
+      for (const id of rejected) optimistic.delete(id);
+      const doc = mergeEnvelopes(state.baseDoc, [...optimistic.values()]);
+      const keep = (entry: UndoEntry) => !entry.ids.some((id) => rejected.has(id));
       return {
         doc,
-        scene,
-        undoStack: [...state.undoStack, { ops, inverses: invertGroup(state.scene, ops) }],
-        redoStack: [],
+        scene: toSceneState(doc),
+        optimistic,
+        undoStack: state.undoStack.filter(keep),
+        redoStack: state.redoStack.filter(keep),
       };
     });
   },
@@ -403,6 +431,17 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     get().dispatch(ops);
   },
 
+  updateText: (id, text) => {
+    const { doc, scene } = get();
+    const object = scene.objects.get(id);
+    if (!object || object.type !== 'text' || (object.text ?? '') === text) return;
+    const chars = textCharsOf(doc, id);
+    const ops = chars.length > 0 ? diffTextOps(id, chars, text) : [];
+    get().dispatch(
+      ops.length > 0 ? ops : [{ kind: 'setProp', objectId: id, prop: 'text', value: text }],
+    );
+  },
+
   deleteSelected: () => {
     if (!canEdit(get())) return;
     const { selection } = get();
@@ -460,6 +499,8 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     const doc = createDoc(objects);
     set({
       doc,
+      baseDoc: doc,
+      optimistic: new Map(),
       scene: toSceneState(doc),
       selection: [],
       undoStack: [],
@@ -608,22 +649,17 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     const { undoStack, redoStack, opSender } = get();
     const entry = undoStack[undoStack.length - 1];
     if (!entry) return;
-    if (opSender) {
-      // Connected: undo is itself an edit. The inverse operations travel to
-      // the gateway like any other operation and are applied on the way back.
-      set({
-        undoStack: undoStack.slice(0, -1),
-        redoStack: [...redoStack, entry],
-      });
-      opSender(entry.inverses, { undoable: false });
-      return;
-    }
-    const envelopes = stampLocal(entry.inverses);
+    const envelopes = opSender
+      ? opSender(entry.inverses, { undoable: false })
+      : stampLocal(entry.inverses);
     set((state) => {
       const doc = mergeEnvelopes(state.doc, envelopes);
+      const optimistic = new Map(state.optimistic);
+      for (const envelope of envelopes) optimistic.set(envelope.id, envelope);
       return {
         doc,
         scene: toSceneState(doc),
+        optimistic,
         undoStack: undoStack.slice(0, -1),
         redoStack: [...redoStack, entry],
       };
@@ -635,20 +671,15 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     const { undoStack, redoStack, opSender } = get();
     const entry = redoStack[redoStack.length - 1];
     if (!entry) return;
-    if (opSender) {
-      set({
-        redoStack: redoStack.slice(0, -1),
-        undoStack: [...undoStack, entry],
-      });
-      opSender(entry.ops, { undoable: false });
-      return;
-    }
-    const envelopes = stampLocal(entry.ops);
+    const envelopes = opSender ? opSender(entry.ops, { undoable: false }) : stampLocal(entry.ops);
     set((state) => {
       const doc = mergeEnvelopes(state.doc, envelopes);
+      const optimistic = new Map(state.optimistic);
+      for (const envelope of envelopes) optimistic.set(envelope.id, envelope);
       return {
         doc,
         scene: toSceneState(doc),
+        optimistic,
         redoStack: redoStack.slice(0, -1),
         undoStack: [...undoStack, entry],
       };

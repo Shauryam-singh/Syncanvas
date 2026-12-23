@@ -110,13 +110,24 @@ function isOp(value: unknown): value is Op {
         typeof value.objectId === 'string' &&
         (value.afterId === null || typeof value.afterId === 'string')
       );
-    case 'editText':
-      return (
-        typeof value.objectId === 'string' &&
-        (value.afterCharId === null || typeof value.afterCharId === 'string') &&
-        (value.insert === undefined || typeof value.insert === 'string') &&
-        (value.deleteCount === undefined || asNumber(value.deleteCount) !== undefined)
-      );
+    case 'editText': {
+      if (typeof value.objectId !== 'string') return false;
+      if (value.afterCharId !== null && typeof value.afterCharId !== 'string') return false;
+      if (value.insert !== undefined && typeof value.insert !== 'string') return false;
+      if (
+        value.deleteCount !== undefined &&
+        (!Number.isInteger(value.deleteCount) || (value.deleteCount as number) < 0)
+      ) {
+        return false;
+      }
+      if (
+        value.deleteIds !== undefined &&
+        (!Array.isArray(value.deleteIds) || !value.deleteIds.every((id) => typeof id === 'string'))
+      ) {
+        return false;
+      }
+      return value.replace === undefined || typeof value.replace === 'boolean';
+    }
     default:
       return false;
   }

@@ -56,6 +56,7 @@ export function PropertiesPanel() {
   const scene = useSceneStore((state) => state.scene);
   const selection = useSceneStore((state) => state.selection);
   const updateObject = useSceneStore((state) => state.updateObject);
+  const updateText = useSceneStore((state) => state.updateText);
   const canEdit = useSceneStore(selectCanEdit);
 
   const selected: SceneObject[] = getObjectsInOrder(scene).filter((object) =>
@@ -145,7 +146,7 @@ export function PropertiesPanel() {
               type="text"
               value={active.text ?? ''}
               disabled={!canEdit}
-              onChange={(event) => updateObject(active.id, { text: event.target.value })}
+              onChange={(event) => updateText(active.id, event.target.value)}
             />
           </label>
         ) : null}

@@ -179,15 +179,17 @@ describe('CRDT document', () => {
     expect(twice.seen.size).toBe(2);
   });
 
-  it('records editText without changing the document yet', () => {
-    const create = env({ kind: 'createObject', object }, { id: 'create', wall: 1 });
+  it('merges editText into the per-character text RGA', () => {
+    const textObject = createSceneObject({ id: 't1', type: 'text', text: 'ab' });
+    const create = env({ kind: 'createObject', object: textObject }, { id: 'create', wall: 1 });
     const edit = env(
-      { kind: 'editText', objectId: 'o1', afterCharId: null, insert: 'hi' },
+      { kind: 'editText', objectId: 't1', afterCharId: 'create:1', insert: 'X' },
       { id: 'edit', wall: 2 },
     );
     const before = apply([create]);
     const after = apply([create, edit]);
-    expect(docFingerprint(after)).toBe(docFingerprint(before));
+    expect(toSceneState(before).objects.get('t1')?.text).toBe('ab');
+    expect(toSceneState(after).objects.get('t1')?.text).toBe('abX');
     expect(after.seen.has('edit')).toBe(true);
   });
 

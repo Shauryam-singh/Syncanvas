@@ -27,8 +27,11 @@ function envelopes(ops: readonly Op[]): OpEnvelope[] {
 }
 
 function reset(objects: SceneObject[] = []) {
+  const doc = createDoc(objects);
   useSceneStore.setState({
-    doc: createDoc(objects),
+    doc,
+    baseDoc: doc,
+    optimistic: new Map(),
     scene: createSceneState(objects),
     selection: [],
     tool: 'select',
@@ -146,33 +149,38 @@ describe('connected mode', () => {
     zIndex: 0,
   };
 
-  /** Collects the operations the store hands to the gateway. */
-  function connect(): Array<{ ops: Op[]; meta: { undoable: boolean } }> {
-    const sent: Array<{ ops: Op[]; meta: { undoable: boolean } }> = [];
-    store().setOpSender((ops, meta) => sent.push({ ops, meta }));
+  /** Collects the stamped envelopes the store hands to the gateway. */
+  function connect(): Array<{ envelopes: OpEnvelope[]; meta: { undoable: boolean } }> {
+    const sent: Array<{ envelopes: OpEnvelope[]; meta: { undoable: boolean } }> = [];
+    store().setOpSender((ops, meta) => {
+      const stamped = envelopes(ops);
+      sent.push({ envelopes: stamped, meta });
+      return stamped;
+    });
     return sent;
   }
 
-  it('sends operations to the gateway instead of applying them', () => {
+  it('applies operations optimistically and records the undo step', () => {
     reset([object]);
     const sent = connect();
     store().dispatch([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
 
     expect(sent).toHaveLength(1);
     expect(sent[0]?.meta.undoable).toBe(true);
-    // The scene is untouched until the gateway confirms the operation.
-    expect(store().scene.objects.get('a')?.x).toBe(0);
-    expect(store().undoStack).toHaveLength(0);
+    expect(store().scene.objects.get('a')?.x).toBe(5);
+    expect(store().undoStack).toHaveLength(1);
+    expect(store().optimistic.size).toBe(1);
   });
 
-  it('applies the confirmed operation and records the undo step', () => {
+  it('treats the gateway echo of its own operation as idempotent', () => {
     reset([object]);
     const sent = connect();
     store().dispatch([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
-    store().applyServerOps(envelopes(sent[0]?.ops ?? []), { mine: true, undoable: true });
+    store().applyServerOps(sent[0]?.envelopes ?? [], { mine: true, undoable: true });
 
     expect(store().scene.objects.get('a')?.x).toBe(5);
     expect(store().undoStack).toHaveLength(1);
+    expect(store().optimistic.size).toBe(0);
   });
 
   it('does not record an undo step for somebody else’s operation', () => {
@@ -186,17 +194,23 @@ describe('connected mode', () => {
     expect(store().undoStack).toHaveLength(0);
   });
 
-  it('sends the inverse operations when undoing', () => {
+  it('sends the inverse operations when undoing and applies them immediately', () => {
     reset([object]);
     const sent = connect();
     store().dispatch([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
-    store().applyServerOps(envelopes(sent[0]?.ops ?? []), { mine: true, undoable: true });
+    store().applyServerOps(sent[0]?.envelopes ?? [], { mine: true, undoable: true });
 
     store().undo();
     expect(sent).toHaveLength(2);
-    expect(sent[1]?.ops).toEqual([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 0 }]);
+    expect(sent[1]?.envelopes[0]?.op).toEqual({
+      kind: 'setProp',
+      objectId: 'a',
+      prop: 'x',
+      value: 0,
+    });
     // The confirmation of an undo is not a new undo step.
     expect(sent[1]?.meta.undoable).toBe(false);
+    expect(store().scene.objects.get('a')?.x).toBe(0);
     expect(store().undoStack).toHaveLength(0);
     expect(store().redoStack).toHaveLength(1);
   });
@@ -205,9 +219,9 @@ describe('connected mode', () => {
     reset([object]);
     const sent = connect();
     store().dispatch([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
-    store().applyServerOps(envelopes(sent[0]?.ops ?? []), { mine: true, undoable: true });
+    store().applyServerOps(sent[0]?.envelopes ?? [], { mine: true, undoable: true });
     store().undo();
-    store().applyServerOps(envelopes(sent[1]?.ops ?? []), { mine: true, undoable: false });
+    store().applyServerOps(sent[1]?.envelopes ?? [], { mine: true, undoable: false });
 
     expect(store().scene.objects.get('a')?.x).toBe(0);
     expect(store().undoStack).toHaveLength(0);
@@ -218,12 +232,39 @@ describe('connected mode', () => {
     reset([object]);
     const sent = connect();
     store().dispatch([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
-    store().applyServerOps(envelopes(sent[0]?.ops ?? []), { mine: true, undoable: true });
+    store().applyServerOps(sent[0]?.envelopes ?? [], { mine: true, undoable: true });
     store().undo();
     store().redo();
 
     expect(sent).toHaveLength(3);
-    expect(sent[2]?.ops).toEqual([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
+    expect(sent[2]?.envelopes[0]?.op).toEqual({
+      kind: 'setProp',
+      objectId: 'a',
+      prop: 'x',
+      value: 5,
+    });
+    expect(store().scene.objects.get('a')?.x).toBe(5);
+  });
+
+  it('applies hydrated offline operations without adding undo steps', () => {
+    reset([object]);
+    const offline = envelopes([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 7 }]);
+    store().applyHydratedOps(offline);
+
+    expect(store().scene.objects.get('a')?.x).toBe(7);
+    expect(store().undoStack).toHaveLength(0);
+    expect(store().optimistic.size).toBe(1);
+  });
+
+  it('rolls back rejected operations from the authoritative baseline', () => {
+    reset([object]);
+    const sent = connect();
+    store().dispatch([{ kind: 'setProp', objectId: 'a', prop: 'x', value: 5 }]);
+    store().rejectOps(sent[0]?.envelopes ?? []);
+
+    expect(store().scene.objects.get('a')?.x).toBe(0);
+    expect(store().undoStack).toHaveLength(0);
+    expect(store().optimistic.size).toBe(0);
   });
 });
 

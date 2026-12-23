@@ -7,6 +7,14 @@ import {
 import type { ObjectRecord, SceneDoc } from './doc.js';
 import { type OrderEntry, type OrderOrigin } from './rga.js';
 import type { Register, Stamp } from './register.js';
+import {
+  emptyTextRga,
+  insertText,
+  mergeTextDelete,
+  type TextDelete,
+  type TextInsert,
+  type TextRga,
+} from './textRga.js';
 
 /**
  * A durable, JSON-safe representation of the whole CRDT document.
@@ -14,10 +22,11 @@ import type { Register, Stamp } from './register.js';
  * Persisting only the projected scene would lose tombstone, register and RGA
  * metadata. A stale operation replayed after a restart could then overwrite a
  * newer value or resurrect a deleted object. This snapshot keeps every part of
- * the merge state (including the seen set) so a reload is indistinguishable
- * from a replica that never stopped.
+ * the merge state (including the seen set and per-character text RGAs) so a
+ * reload is indistinguishable from a replica that never stopped.
  */
-export const SERIALIZED_DOC_VERSION = 1;
+export const SERIALIZED_DOC_VERSION = 2;
+const LEGACY_DOC_VERSION = 1;
 
 export interface SerializedStamp {
   wall: number;
@@ -42,10 +51,29 @@ export interface SerializedOrderEntry extends SerializedStamp {
   origin: OrderOrigin;
 }
 
+export interface SerializedTextInsert extends SerializedStamp {
+  charId: string;
+  char: string;
+  afterCharId: string | null;
+}
+
+export interface SerializedTextDelete extends SerializedStamp {
+  afterCharId: string | null;
+  deleteIds?: string[];
+  deleteCount?: number;
+  replace?: boolean;
+}
+
+export interface SerializedTextRga {
+  inserts: SerializedTextInsert[];
+  deletes: SerializedTextDelete[];
+}
+
 export interface SerializedDoc {
   version: typeof SERIALIZED_DOC_VERSION;
   objects: SerializedObjectRecord[];
   order: SerializedOrderEntry[];
+  texts: Array<[string, SerializedTextRga]>;
   /** Every accepted operation id, so a reloaded replica can still ack resends. */
   seen: string[];
 }
@@ -76,6 +104,28 @@ function cloneOrigin(origin: OrderOrigin): OrderOrigin {
     : { kind: origin.kind };
 }
 
+function serializeTextRga(rga: TextRga): SerializedTextRga {
+  return {
+    inserts: [...rga.inserts.values()]
+      .sort((a, b) => (a.charId < b.charId ? -1 : a.charId > b.charId ? 1 : 0))
+      .map((node) => ({
+        ...toStamp(node),
+        charId: node.charId,
+        char: node.char,
+        afterCharId: node.afterCharId,
+      })),
+    deletes: [...rga.deletes.values()]
+      .sort((a, b) => (a.opId < b.opId ? -1 : a.opId > b.opId ? 1 : 0))
+      .map((del) => ({
+        ...toStamp(del),
+        afterCharId: del.afterCharId,
+        ...(del.deleteIds ? { deleteIds: [...del.deleteIds] } : {}),
+        ...(del.deleteCount !== undefined ? { deleteCount: del.deleteCount } : {}),
+        ...(del.replace !== undefined ? { replace: del.replace } : {}),
+      })),
+  };
+}
+
 /** Converts a document into a deterministic, JSON-safe value. */
 export function serializeDoc(doc: SceneDoc): SerializedDoc {
   const objects = [...doc.objects.values()]
@@ -97,10 +147,15 @@ export function serializeDoc(doc: SceneDoc): SerializedDoc {
       origin: cloneOrigin(entry.origin),
     }));
 
+  const texts = [...doc.texts.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map<[string, SerializedTextRga]>(([id, rga]) => [id, serializeTextRga(rga)]);
+
   return {
     version: SERIALIZED_DOC_VERSION,
     objects,
     order,
+    texts,
     seen: [...doc.seen].sort(),
   };
 }
@@ -146,19 +201,81 @@ function readOrigin(value: unknown): OrderOrigin | null {
   return null;
 }
 
+function readTextRga(value: unknown): TextRga | null {
+  if (!isRecord(value) || !Array.isArray(value.inserts) || !Array.isArray(value.deletes)) {
+    return null;
+  }
+  let rga = emptyTextRga();
+  for (const raw of value.inserts) {
+    const stamp = readStamp(raw);
+    if (!stamp || !isRecord(raw)) return null;
+    if (
+      typeof raw.charId !== 'string' ||
+      typeof raw.char !== 'string' ||
+      raw.char.length !== 1 ||
+      (raw.afterCharId !== null && typeof raw.afterCharId !== 'string')
+    ) {
+      return null;
+    }
+    const node: TextInsert = {
+      ...fromStamp(stamp),
+      charId: raw.charId,
+      char: raw.char,
+      afterCharId: raw.afterCharId as string | null,
+    };
+    const inserts = new Map(rga.inserts);
+    inserts.set(node.charId, node);
+    rga = { ...rga, inserts };
+  }
+  for (const raw of value.deletes) {
+    const stamp = readStamp(raw);
+    if (!stamp || !isRecord(raw)) return null;
+    if (raw.afterCharId !== null && typeof raw.afterCharId !== 'string') return null;
+    if (
+      raw.deleteIds !== undefined &&
+      (!Array.isArray(raw.deleteIds) || !raw.deleteIds.every((id) => typeof id === 'string'))
+    ) {
+      return null;
+    }
+    if (
+      raw.deleteCount !== undefined &&
+      (!Number.isInteger(raw.deleteCount) || (raw.deleteCount as number) < 0)
+    ) {
+      return null;
+    }
+    if (raw.replace !== undefined && typeof raw.replace !== 'boolean') return null;
+    const del: TextDelete = {
+      ...fromStamp(stamp),
+      afterCharId: raw.afterCharId as string | null,
+      ...(raw.deleteIds ? { deleteIds: raw.deleteIds as string[] } : {}),
+      ...(raw.deleteCount !== undefined ? { deleteCount: raw.deleteCount as number } : {}),
+      ...(raw.replace !== undefined ? { replace: raw.replace as boolean } : {}),
+    };
+    rga = mergeTextDelete(rga, del);
+  }
+  return rga;
+}
+
 /**
  * Rebuilds a document from a persisted snapshot.
  *
- * Throws on malformed input instead of silently dropping CRDT metadata; a
- * gateway that cannot read its own snapshot should fall back to the operation
- * log (the caller catches this at the room level).
+ * Version 1 snapshots (whole-string text registers) are upgraded to the
+ * character RGA so existing Postgres snapshots remain readable. Throws on
+ * malformed input instead of silently dropping CRDT metadata; a gateway that
+ * cannot read its own snapshot should fall back to the operation log.
  */
 export function deserializeDoc(value: unknown): SceneDoc {
-  if (!isRecord(value) || value.version !== SERIALIZED_DOC_VERSION) {
+  if (
+    !isRecord(value) ||
+    (value.version !== SERIALIZED_DOC_VERSION && value.version !== LEGACY_DOC_VERSION)
+  ) {
     throw new Error('Unsupported snapshot document version');
   }
   if (!Array.isArray(value.objects) || !Array.isArray(value.order) || !Array.isArray(value.seen)) {
     throw new Error('Malformed snapshot document');
+  }
+  if (value.version === SERIALIZED_DOC_VERSION && !Array.isArray(value.texts)) {
+    throw new Error('Malformed text RGAs in snapshot');
   }
 
   const objects = new Map<string, ObjectRecord>();
@@ -206,15 +323,52 @@ export function deserializeDoc(value: unknown): SceneDoc {
     order.set(raw.objectId, { ...fromStamp(stamp), objectId: raw.objectId, origin });
   }
 
+  const texts = new Map<string, TextRga>();
+  if (value.version === SERIALIZED_DOC_VERSION) {
+    for (const entry of value.texts as unknown[]) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') {
+        throw new Error('Malformed text RGA entry in snapshot');
+      }
+      const rga = readTextRga(entry[1]);
+      if (!rga) throw new Error('Malformed text RGA in snapshot');
+      texts.set(entry[0], rga);
+    }
+  } else {
+    for (const [objectId, record] of objects) {
+      const register = record.props.get('text');
+      if (!register || typeof register.value !== 'string') continue;
+      let rga = mergeTextDelete(emptyTextRga(), {
+        afterCharId: null,
+        replace: true,
+        hlc: register.hlc,
+        opId: register.opId,
+      });
+      rga = insertText(rga, register.opId, null, register.value, {
+        hlc: register.hlc,
+        opId: register.opId,
+      });
+      texts.set(objectId, rga);
+    }
+  }
+
   if (!value.seen.every((id): id is string => typeof id === 'string')) {
     throw new Error('Malformed seen set in snapshot');
   }
 
-  return { objects, order, seen: new Set(value.seen) };
+  return { objects, order, texts, seen: new Set(value.seen) };
 }
 
 /** True when a value looks like a snapshot this version can load. */
 export function isSerializedDoc(value: unknown): value is SerializedDoc {
-  if (!isRecord(value) || value.version !== SERIALIZED_DOC_VERSION) return false;
-  return Array.isArray(value.objects) && Array.isArray(value.order) && Array.isArray(value.seen);
+  if (!isRecord(value)) return false;
+  if (value.version === LEGACY_DOC_VERSION) {
+    return Array.isArray(value.objects) && Array.isArray(value.order) && Array.isArray(value.seen);
+  }
+  return (
+    value.version === SERIALIZED_DOC_VERSION &&
+    Array.isArray(value.objects) &&
+    Array.isArray(value.order) &&
+    Array.isArray(value.texts) &&
+    Array.isArray(value.seen)
+  );
 }

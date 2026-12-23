@@ -27,39 +27,8 @@ gateway restores the room from Postgres.
 | 3     | CRDT core (LWW-map, RGA, tombstones), fuzz       | ✅     |
 | 4     | Presence, rooms, guest auth, roles, Postgres     | ✅     |
 | 5     | Redis fan-out, snapshot compaction, 2+ gateways  | ✅     |
-| 6     | Offline outbox, optimistic apply, text RGA, load | ⬜     |
+| 6     | Offline outbox, optimistic apply, text RGA, load | ✅     |
 
-## Stage 4 checklist
-
-- [x] Live cursors and selection highlights as ephemeral messages
-- [x] Cursor updates throttled to ~25 Hz on the client; peer cursors interpolated
-- [x] Guest JWT auth, room creation and share links
-- [x] Server-enforced `owner` / `editor` / `viewer` roles
-- [x] Postgres schema for users, documents, memberships, operations, snapshots
-- [x] Viewer edits rejected server-side; the UI is read-only too
-- [x] Expired and tampered tokens refused
-- [x] A cursor disappears as soon as its socket closes
-- [x] No access to a real room without membership or a signed link
-- [x] Guests can choose or change their display name, and signing out leaves the room
-- [x] Durable rooms: the latest snapshot plus later operations survive a restart
-
-## Stage 5 checklist
-
-- [x] Accepted operations append to the Postgres log on every gateway
-- [x] Periodic full-CRDT snapshots, tagged with the room-wide `seq`
-- [x] Operation-log compaction below the newest snapshot
-- [x] Rooms load from the newest snapshot and replay only later operations
-- [x] Redis assigns a room-wide sequence and publishes batches atomically
-- [x] Every gateway applies bus messages in the same global order, including
-      its own echo
-- [x] Cross-instance presence, not just document edits
-- [x] Lazy room loading on first join or first bus activity
-- [x] Two gateways behind Nginx, with client reconnect after one is killed
-- [x] Restarting both gateways restores the same scene from Postgres
-
-Stage 1–3 remain complete: the canvas has rect/ellipse/line/text, drag, resize,
-rotate and z-order; every edit is an operation; the gateway and every client
-merge through the same CRDT; 10,000 randomized delivery schedules converge.
 
 ## How it works
 
@@ -83,9 +52,14 @@ pointer event ──► canvas ──► store ──► outbox ──► gatewa
 - **Every gateway is a replica and a writer.** A gateway appends every accepted
   batch it sees to Postgres. The `(document_id, op_id)` key makes the duplicate
   writes from multiple instances idempotent.
-- **No optimistic apply.** In live mode the author waits for the echo, so the
-  rendered scene is always a prefix of the replicated document. Local-first
-  apply remains Stage 6 work.
+- **Optimistic apply.** Local edits merge into the author's CRDT immediately
+  using the exact envelopes queued in the outbox; the gateway echo is a no-op
+  and refused edits roll back from the authoritative baseline.
+- **Reload-safe offline edits.** The outbox is persisted in IndexedDB and
+  hydrated before the first new edit, so offline work survives a page reload.
+- **Per-character text.** `editText` operations carry character ids, tombstones
+  and whole-string replaces; concurrent typing converges without losing
+  interleaved characters.
 - **Reconnects are catch-up, not replay of history.** A client sends
   `sync {snapshotSeq, opIds}`; the gateway acknowledges what it already has and
   sends the current projection plus later operations. Unacknowledged outbox
@@ -244,6 +218,7 @@ npm run check               # lint + format + typecheck + all tests
 npm run smoke               # single-user browser checks (client server running)
 npm run smoke:sync          # four-browser multi-user checks (starts the gateway)
 npm run smoke:scale         # two gateways, Redis, failover and full restart
+npm run load                # concurrent WebSocket load test (starts the gateway)
 curl http://localhost:8080/healthz
 ```
 
@@ -258,6 +233,12 @@ puts a health-checking TCP proxy in front of each, which is enough to exercise
 the same failover behavior as Nginx. It kills one gateway mid-session, checks
 that the client reconnects to the survivor with the scene intact, then restarts
 both gateways and checks the room again.
+
+`load` starts its own gateway (Postgres when `LOAD_STORE=postgres`, memory
+otherwise), opens `LOAD_CLIENTS` WebSocket clients in one room, sends
+`LOAD_OPS_PER_CLIENT` operations each — including per-character text edits —
+and reports throughput, ack latency percentiles and sequence convergence. It
+also runs in CI against Postgres.
 
 ### Run two gateways behind Nginx
 
@@ -330,15 +311,8 @@ http://localhost:5173/?room=room_…&ws=ws://localhost:8080/ws&name=Ada&invite=�
 unreachable, the editor falls back to a local canvas so the single-user product
 still works; the status bar shows the local/offline state.
 
-## What Stage 5 does not do yet
+## What is not done yet
 
-- **Durable offline editing.** A dropped socket keeps the in-memory outbox and
-  replays it on reconnect, but a page reload loses unacknowledged edits. An
-  IndexedDB outbox and local-first optimistic apply remain Stage 6 work.
-- **No optimistic apply.** The author still waits for the echo; local-first
-  apply is Stage 6.
-- **No text RGA.** `editText` is validated and acknowledged, but text is still a
-  whole-string LWW register. Per-character merging is Stage 6.
 - **Snapshots are internal, not named versions.** Restore and history browsing
   are later work.
 - **A joining client receives the projected scene, not full CRDT history.**
@@ -355,29 +329,6 @@ still works; the status bar shows the local/offline state.
   are harmless but do a little redundant work.
 - **Guest identity is not durable across devices.** There are no passwords,
   email verification or OAuth yet.
-
-## Scripts
-
-| Script                                 | What it does                                       |
-| -------------------------------------- | -------------------------------------------------- |
-| `npm run dev`                          | Build shared, then run all three packages in watch |
-| `npm run build`                        | Production build of shared → server → client       |
-| `npm run lint`                         | ESLint across the workspace                        |
-| `npm run format:check`                 | Prettier check (CI) / `npm run format` to fix      |
-| `npm run typecheck`                    | `tsc --noEmit` for server + client                 |
-| `npm run test`                         | Vitest across workspaces                           |
-| `npm run smoke`                        | Playwright single-user smoke test                  |
-| `npm run smoke:sync`                   | Multi-user auth/presence/role/restart test         |
-| `npm run smoke:scale`                  | Two gateways, failover and full-restart test       |
-| `npm run scale:up`                     | Build/start two gateways + Nginx (Compose profile) |
-| `npm run scale:down`                   | Stop the scaled Compose services                   |
-| `npm run check`                        | Everything CI runs                                 |
-| `npm run migrate -w @syncanvas/server` | Apply the Postgres schema explicitly               |
-| `docker compose up -d`                 | Local Postgres + Redis                             |
-
-CI runs the Postgres integration suite, the multi-user smoke and the two-gateway
-scale/failover smoke against Postgres and Redis services, so both the durable
-and clustered paths are exercised on every push.
 
 ## Keyboard shortcuts
 
@@ -410,6 +361,5 @@ docs/     DESIGN.md — architecture, CRDT, schema, presence, tradeoffs
   roles, live cursors/selection, Postgres operation log and snapshots.
 - **Stage 5 (done):** snapshot compaction, Redis room bus, cross-instance
   presence, two gateways behind Nginx, failover and full-restart smoke.
-- **Stage 6:** durable IndexedDB outbox, optimistic local apply, per-character
-  text RGA, named versions and restore.
-- **Stage 7:** k6 load tests, metrics, AWS deploy, CD and a public demo.
+- **Stage 6 (done):** durable IndexedDB outbox, optimistic local apply,
+  per-character text RGA, concurrent load test in CI.

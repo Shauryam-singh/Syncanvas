@@ -55,12 +55,19 @@ const zOrderArb: fc.Arbitrary<Op> = fc
   .map(([objectId, afterId]): Op => ({ kind: 'insertZOrder', objectId, afterId }));
 
 const editTextArb: fc.Arbitrary<Op> = fc
-  .tuple(objectIdArb, fc.string({ minLength: 1, maxLength: 4 }))
-  .map(([objectId, insert]): Op => ({
+  .tuple(
+    objectIdArb,
+    fc.string({ minLength: 0, maxLength: 4 }),
+    fc.integer({ min: 0, max: 3 }),
+    fc.boolean(),
+  )
+  .map(([objectId, insert, deleteCount, replace]): Op => ({
     kind: 'editText',
     objectId,
     afterCharId: null,
-    insert,
+    ...(insert.length > 0 || replace ? { insert } : {}),
+    ...(deleteCount > 0 ? { deleteCount } : {}),
+    ...(replace ? { replace: true } : {}),
   }));
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(

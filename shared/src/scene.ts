@@ -106,10 +106,26 @@ export function applyOp(state: SceneState, op: Op): SceneState {
       };
     }
 
-    case 'editText':
-      // The per-character text RGA is stage 5. Until then the editor edits
-      // whole strings through `setProp('text', …)` and text is an LWW register.
-      return state;
+    case 'editText': {
+      const object = state.objects.get(op.objectId);
+      if (!object || object.type !== 'text') return state;
+      const current = object.text ?? '';
+      let next: string;
+      if (op.replace) {
+        next = op.insert ?? '';
+      } else if (op.deleteIds) {
+        return state;
+      } else {
+        const origin = op.afterCharId === null ? -1 : current.indexOf(op.afterCharId);
+        const start = origin + 1;
+        const deleteCount = Math.min(op.deleteCount ?? 0, Math.max(0, current.length - start));
+        next = current.slice(0, start) + (op.insert ?? '') + current.slice(start + deleteCount);
+      }
+      if (next === current) return state;
+      const objects = new Map(state.objects);
+      objects.set(op.objectId, { ...object, text: next });
+      return { ...state, objects };
+    }
   }
 }
 
@@ -167,8 +183,11 @@ export function invertOp(state: SceneState, op: Op): Op | null {
       const previous = index === 0 ? null : (state.order[index - 1] ?? null);
       return { kind: 'insertZOrder', objectId: op.objectId, afterId: previous };
     }
-    case 'editText':
-      return null;
+    case 'editText': {
+      const object = state.objects.get(op.objectId);
+      if (!object || object.type !== 'text') return null;
+      return { kind: 'setProp', objectId: op.objectId, prop: 'text', value: object.text ?? '' };
+    }
   }
 }
 

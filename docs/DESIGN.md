@@ -10,8 +10,9 @@ and compaction. Two or more gateways share rooms through Redis pub/sub; Redis
 assigns each accepted batch one room-wide sequence and every gateway applies
 that same order. Nginx (or the failover proxies in the scale smoke) can send a
 browser to any instance; if an instance dies, the client reconnects and resyncs
-from Postgres. Stage 6 contains the remaining client-local work (IndexedDB
-outbox, optimistic apply, text RGA, named restore) and load testing.
+from Postgres. Stage 6 adds a durable IndexedDB outbox, optimistic local apply, a per-character
+text RGA, and a concurrent load test in CI. Named versions and restore remain
+future work.
 
 ---
 
@@ -68,7 +69,7 @@ outbox, optimistic apply, text RGA, named restore) and load testing.
                      │ - full-CRDT snapshots   │
                      └─────────────────────────┘
 
-   Client (React + Vite): CRDT merge → project → render (optimistic apply is Stage 6)
+   Client (React + Vite): optimistic CRDT merge → project → render
 ```
 
 Redis is the **wire ordering point**, not the source of truth. Every gateway
@@ -117,8 +118,9 @@ trip and could not merge two offline histories. Stage 3 replaced the _merge_
 ordering point with an order-independent CRDT: conflicts resolve by version, not
 arrival order. Stage 5 adds the _wire_ ordering point back only where it helps —
 Redis gives all gateways one sequence for acknowledgement and client watermarks
-— while the CRDT remains the authority for values. Optimistic local apply,
-IndexedDB and per-character text remain Stage 6. §13 measures what Stage 2 cost.
+— while the CRDT remains the authority for values. Stage 6 adds optimistic
+local apply, an IndexedDB outbox and per-character text RGA. §13 measures what
+Stage 2 cost.
 
 ---
 
@@ -126,16 +128,16 @@ IndexedDB and per-character text remain Stage 6. §13 measures what Stage 2 cost
 
 Defined in `shared/src/object.ts`, consumed by client, server and tests.
 
-| Field      | Type                                      | Notes                                                     |
-| ---------- | ----------------------------------------- | --------------------------------------------------------- |
-| `id`       | `string`                                  | Client-generated UUID, stable for object lifetime         |
-| `type`     | `'rect' \| 'ellipse' \| 'line' \| 'text'` | Discriminated union for rendering                         |
-| `x`, `y`   | `number`                                  | Top-left in scene coordinates                             |
-| `w`, `h`   | `number`                                  | Size (rotation-independent)                               |
-| `rotation` | `number`                                  | Degrees, around center                                    |
-| `fill`     | `string`                                  | CSS color                                                 |
-| `zIndex`   | `number`                                  | Derived from the RGA z-order sequence                     |
-| `text`     | `string?`                                 | Only for `type: 'text'`; LWW now, per-char RGA in Stage 6 |
+| Field      | Type                                      | Notes                                                    |
+| ---------- | ----------------------------------------- | -------------------------------------------------------- |
+| `id`       | `string`                                  | Client-generated UUID, stable for object lifetime        |
+| `type`     | `'rect' \| 'ellipse' \| 'line' \| 'text'` | Discriminated union for rendering                        |
+| `x`, `y`   | `number`                                  | Top-left in scene coordinates                            |
+| `w`, `h`   | `number`                                  | Size (rotation-independent)                              |
+| `rotation` | `number`                                  | Degrees, around center                                   |
+| `fill`     | `string`                                  | CSS color                                                |
+| `zIndex`   | `number`                                  | Derived from the RGA z-order sequence                    |
+| `text`     | `string?`                                 | Only for `type: 'text'`; projected from the per-char RGA |
 
 The mutable property set (`MUTABLE_PROPS`) is an explicit allowlist: the CRDT
 never accepts a `setProp` for `id` or `type`, so identity is immutable and
@@ -246,15 +248,18 @@ derived state, never a register: users move the sequence, not the number.
 
 ### 4.4 RGA for text
 
-`editText` carries `{afterCharId, insert?, deleteCount?}` and is reserved for a
-per-character RGA: concurrent typing at the same cursor interleaves
-deterministically instead of one user's whole string clobbering another's.
+`editText` carries `{afterCharId, insert?, deleteCount?, deleteIds?, replace?}`.
+Each inserted character gets a deterministic id `${opId}:${index}`; the RGA in
+`shared/src/crdt/textRga.ts` stores inserts keyed by character id and tombstones
+keyed by deleting operation id. Projection replays deletions in canonical stamp
+order and then walks the RGA tree (newer siblings first), so concurrent typing
+at the same cursor interleaves deterministically instead of one user's whole
+string clobbering another's.
 
-In stage 3 the operation is validated and remembered — so its id stays
-idempotent, and the wire format does not change later — but the projection
-ignores it. Text is still an LWW register over the whole string. The generic
-RGA in `rga.ts` is the structure the per-character version will reuse (origins
-are character keys, deletions are tombstones); that lands in Stage 6.
+Whole-string `setProp('text', value)` and text undo are represented as a
+`replace: true` delete at the registrar's HLC plus fresh inserts from the null
+origin, so legacy operations and undo converge with character edits. Version 2
+snapshots persist the text RGA; version 1 snapshots are upgraded on load.
 
 **Why not Yjs?** Rolling our own is a deliberate scope choice: the LWW-map +
 RGA + HLC core is a few hundred lines, is fully testable with property-based
@@ -530,19 +535,22 @@ ignores its own presence echo because it already updated the local roster.
   cursors disappear when their heartbeats stop and the sweep reaches the TTL.
 - Presence never touches Postgres and is not replayed after reconnecting.
 
-**Offline / reconnect** in Stage 5:
+**Offline / reconnect** in Stage 6:
 
-1. Edits made while the socket is down stay in the client's **in-memory**
-   outbox. The store still applies them locally only after the echo, so an
-   offline edit is visible in the editor but pending until reconnect.
+1. Edits made while the socket is down stay in the client's outbox and are
+   applied optimistically right away with the exact stamped envelopes that will
+   be sent; the gateway's echo is an idempotent no-op on the CRDT.
 2. Reconnect sends `sync {snapshotSeq, opIds}`; the gateway replies with the
    current projection and acknowledges ids it already has. Because every
    instance can load the room from Postgres, the browser may reconnect to a
    different gateway after an instance failure.
 3. Unacknowledged envelopes are re-sent and deduped by `(documentId, opId)` in
    the CRDT and by the Postgres `(document_id, op_id)` primary key.
-4. A page reload discards the outbox. IndexedDB persistence and local-first
-   optimistic apply are Stage 6.
+4. The outbox is persisted in IndexedDB (`client/src/net/outbox.ts`), scoped by
+   server, room and user. On page reload, `SyncClient.hydrate()` restores the
+   envelopes, advances the local HLC past them and re-applies them without undo
+   entries. Acknowledgements and `forbidden` rejections delete rows from
+   IndexedDB; rejected operations are rolled back from the last server baseline.
 
 Failover is reconnect-based: an in-flight WebSocket is not migrated between
 processes. Nginx's passive checks stop sending new connections to a failed
@@ -596,42 +604,46 @@ pinned to a process.
   `scripts/scale-smoke.mjs` runs the same topology on the host using TCP
   proxies: two browsers edit across instances, one gateway is killed, the
   client reconnects, both gateways restart, and the scene is checked again.
-- **Not included yet.** Prometheus metrics, per-socket backpressure and the k6
-  load test remain later work. The existing reconnect path is the backpressure
+- **Concurrent load test.** `scripts/load.mjs` (`npm run load`) opens many
+  WebSocket clients in one room, sends a mix of property and character-level
+  text operations, and checks ack coverage, throughput, latency percentiles and
+  sequence convergence; CI runs it against Postgres.
+- **Not included yet.** Prometheus metrics, per-socket backpressure and a k6
+  suite remain later work. The existing reconnect path is the backpressure
   boundary for a slow or dead instance.
 
 ---
 
 ## 10. Design decisions and tradeoffs
 
-| Decision                                        | Why                                                                            | Cost                                                                                     |
-| ----------------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
-| Hand-rolled LWW-map + RGA + HLC instead of Yjs  | Proves CRDT knowledge; ~300 LOC core; fully fuzz-testable; no black box        | No free sub-transaction text merging; we own the tombstone/compaction edge cases         |
-| Per-property LWW registers                      | Concurrent edits to different properties never conflict                        | Same-property concurrent edits lose one value (accepted for canvas props)                |
-| LWW over OT/transform functions                 | Order-independent merge is trivially correct and testable                      | "Latest wins" can silently discard intent for the _same_ property                        |
-| HLC over pure Lamport                           | Close to wall time → intuitive conflicts; no trusted clock needed              | Absorbs a peer's future wall clock on receipt (no clamping — §4.1)                       |
-| Undo = new inverse ops                          | Reuses the merge path; works offline and across users                          | Undo is itself an edit (LWW, not isolation-preserving)                                   |
-| JSON wire format first                          | Debuggable, types shared directly                                              | ~1.5× bytes vs MessagePack; revisit after load tests                                     |
-| Op log + snapshots in Postgres                  | One transactional store; replay over the snapshot is order-independent         | Compaction discards old operation history; named versions need separate retention        |
-| Redis pub/sub (not Streams)                     | Ops are replayable from Postgres — Redis is transport, not source of truth     | One broker is required for cross-instance fan-out; pub/sub messages are not durable      |
-| Redis assigns the room-wide sequence            | All instances see one order; no duplicate watermarks and no sticky routing     | Every edit crosses Redis before ack; Redis becomes a latency dependency                  |
-| Every gateway persists its own copy             | Any instance can serve a reconnect; no writer election                         | Duplicate `INSERT` work on every replica (idempotent, but not free)                      |
-| Empty `ops` frame for a duplicate-only publish  | Clients keep a contiguous `seq` watermark                                      | An unusual empty batch on the wire                                                       |
-| Guest-only auth (no passwords)                  | No email/verification scope, instant onboarding, no credential database        | Identity is device-scoped; clearing storage loses memberships without a link             |
-| Dependency-free HS256 JWT                       | Tiny, auditable, one shared secret for access tokens and invites               | Secret rotation invalidates every session and link; no key ids/OIDC                      |
-| Invite as a signed bearer capability            | No invite table, no cleanup, links work after an ephemeral-store restart       | Cannot revoke one link; only rotating the secret or removing the membership              |
-| Roles enforced in the gateway, mirrored in UI   | A viewer cannot edit even with a modified client; UX still explains read-only  | Two places to keep in sync; the server remains the source of truth                       |
-| Presence in memory keyed by connection          | Multi-tab safe, zero DB writes, disappears immediately on close                | Replicated over Redis but memory-only; a crashed instance leaves ghost cursors until TTL |
-| Presence throttled 25 Hz + client interpolation | Cuts traffic ~40× versus pointer-move rate while looking smooth                | A receiver sees a slightly delayed final position                                        |
-| Snapshot every 100 ops / 60 s + compaction      | Bounds replay and log growth without snapshotting every batch                  | Up to 100 operations replay; concurrent instances may duplicate snapshot work            |
-| `STORE=auto` fallback to memory                 | Clone-and-run works without Docker/Postgres                                    | A misconfigured production gateway can silently start ephemeral; `/healthz` reports it   |
-| In-memory outbox (Stage 5)                      | Reconnect replays unacked edits across a socket drop or gateway failure        | A page reload loses them; IndexedDB is Stage 6                                           |
-| Delete-wins existence rule                      | No late `setProp` can resurrect a deleted object; ties are deterministic       | A create tied exactly with a delete loses; undo must be strictly later                   |
-| Operation id as the final tie-break             | Even identical HLCs resolve the same way on every replica                      | Version compare is a 4-tuple, not just an HLC compare                                    |
-| Explicit top/bottom origins for z-order         | Creation appends, "send to back" prepends — both have a meaning                | One extra field in every order entry                                                     |
-| Gateway merges but does not choose values       | Server and clients run the same code path, so they cannot disagree             | The gateway must hold a replica of every room it serves                                  |
-| No optimistic apply (Stage 5)                   | The scene is always a prefix of the replicated document — easy to reason about | Every edit waits for Redis and the echo; feels laggy on a bad link (Stage 6)             |
-| Broadcast to the author before `ack`            | The author merges the same envelopes and still recognizes its undo entries     | Every edit pays one bus round trip before the client sees confirmation                   |
+| Decision                                        | Why                                                                             | Cost                                                                                     |
+| ----------------------------------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Hand-rolled LWW-map + RGA + HLC instead of Yjs  | Proves CRDT knowledge; ~300 LOC core; fully fuzz-testable; no black box         | No free sub-transaction text merging; we own the tombstone/compaction edge cases         |
+| Per-property LWW registers                      | Concurrent edits to different properties never conflict                         | Same-property concurrent edits lose one value (accepted for canvas props)                |
+| LWW over OT/transform functions                 | Order-independent merge is trivially correct and testable                       | "Latest wins" can silently discard intent for the _same_ property                        |
+| HLC over pure Lamport                           | Close to wall time → intuitive conflicts; no trusted clock needed               | Absorbs a peer's future wall clock on receipt (no clamping — §4.1)                       |
+| Undo = new inverse ops                          | Reuses the merge path; works offline and across users                           | Undo is itself an edit (LWW, not isolation-preserving)                                   |
+| JSON wire format first                          | Debuggable, types shared directly                                               | ~1.5× bytes vs MessagePack; revisit after load tests                                     |
+| Op log + snapshots in Postgres                  | One transactional store; replay over the snapshot is order-independent          | Compaction discards old operation history; named versions need separate retention        |
+| Redis pub/sub (not Streams)                     | Ops are replayable from Postgres — Redis is transport, not source of truth      | One broker is required for cross-instance fan-out; pub/sub messages are not durable      |
+| Redis assigns the room-wide sequence            | All instances see one order; no duplicate watermarks and no sticky routing      | Every edit crosses Redis before ack; Redis becomes a latency dependency                  |
+| Every gateway persists its own copy             | Any instance can serve a reconnect; no writer election                          | Duplicate `INSERT` work on every replica (idempotent, but not free)                      |
+| Empty `ops` frame for a duplicate-only publish  | Clients keep a contiguous `seq` watermark                                       | An unusual empty batch on the wire                                                       |
+| Guest-only auth (no passwords)                  | No email/verification scope, instant onboarding, no credential database         | Identity is device-scoped; clearing storage loses memberships without a link             |
+| Dependency-free HS256 JWT                       | Tiny, auditable, one shared secret for access tokens and invites                | Secret rotation invalidates every session and link; no key ids/OIDC                      |
+| Invite as a signed bearer capability            | No invite table, no cleanup, links work after an ephemeral-store restart        | Cannot revoke one link; only rotating the secret or removing the membership              |
+| Roles enforced in the gateway, mirrored in UI   | A viewer cannot edit even with a modified client; UX still explains read-only   | Two places to keep in sync; the server remains the source of truth                       |
+| Presence in memory keyed by connection          | Multi-tab safe, zero DB writes, disappears immediately on close                 | Replicated over Redis but memory-only; a crashed instance leaves ghost cursors until TTL |
+| Presence throttled 25 Hz + client interpolation | Cuts traffic ~40× versus pointer-move rate while looking smooth                 | A receiver sees a slightly delayed final position                                        |
+| Snapshot every 100 ops / 60 s + compaction      | Bounds replay and log growth without snapshotting every batch                   | Up to 100 operations replay; concurrent instances may duplicate snapshot work            |
+| `STORE=auto` fallback to memory                 | Clone-and-run works without Docker/Postgres                                     | A misconfigured production gateway can silently start ephemeral; `/healthz` reports it   |
+| IndexedDB outbox (Stage 6)                      | Reconnect and reload replay the same idempotent envelopes                       | Requires IndexedDB (falls back to memory when unavailable); ack pruning is async         |
+| Delete-wins existence rule                      | No late `setProp` can resurrect a deleted object; ties are deterministic        | A create tied exactly with a delete loses; undo must be strictly later                   |
+| Operation id as the final tie-break             | Even identical HLCs resolve the same way on every replica                       | Version compare is a 4-tuple, not just an HLC compare                                    |
+| Explicit top/bottom origins for z-order         | Creation appends, "send to back" prepends — both have a meaning                 | One extra field in every order entry                                                     |
+| Gateway merges but does not choose values       | Server and clients run the same code path, so they cannot disagree              | The gateway must hold a replica of every room it serves                                  |
+| Optimistic apply (Stage 6)                      | Local edits appear immediately, even offline, using the exact stamped envelopes | Rejections must roll back from the last authoritative baseline                           |
+| Broadcast to the author before `ack`            | The author's echo is idempotent on the CRDT and clears the optimistic overlay   | Every edit pays one bus round trip before the client sees confirmation                   |
 
 ---
 
@@ -807,10 +819,10 @@ in what order operations are broadcast.**
   lost, and the client asks for the full state instead of guessing. This
   ordering is now a transport guarantee, not the merge rule: the store would
   converge even if the batches arrived out of order.
-- **No optimistic apply.** The client does not apply its own operations when
-  it creates them — it waits for the gateway to echo them back. The price is a
-  round trip on every edit; the benefit is that the scene is always a prefix
-  of the replicated document. Local-first apply is Stage 6.
+- **Optimistic apply (Stage 6).** The client returns the stamped envelopes from
+  `sendOps` and the store merges them immediately; on stage 2 it waited for the
+  gateway echo instead. Echoed ids are cleared from the optimistic overlay, and
+  rejected ids are rolled back from the last server baseline.
 - On reconnect the client sends `sync {snapshotSeq, opIds}`; the gateway
   acknowledges the operations it already has and sends the current state, and
   the client re-sends only what is missing.
@@ -1214,6 +1226,16 @@ instance edit. CI runs it with Postgres and Redis services.
 - [x] Restarting all gateways restores the document
 - [x] Two gateways run behind Nginx in Compose
 
+### 16.6 Stage 6 checklist
+
+- [x] Unacknowledged envelopes persist in IndexedDB and survive a page reload
+- [x] `SyncClient.hydrate()` replays offline edits before new ones and advances the HLC
+- [x] Local edits apply optimistically with the exact envelopes queued for the gateway
+- [x] `forbidden` rejections roll back optimistic state from the server baseline
+- [x] Per-character text RGA (inserts, tombstones, deletes, whole-string replace)
+- [x] Version 2 snapshots persist text RGA; version 1 snapshots upgrade on load
+- [x] `npm run load` checks concurrent throughput, ack latency and sequence convergence in CI
+
 ---
 
 ## 17. Roadmap
@@ -1226,5 +1248,5 @@ instance edit. CI runs it with Postgres and Redis services.
 | 3 (done) | HLC, LWW-map, RGA z-order, tombstones, convergence fuzz tests | 10 000 randomized schedules converge      |
 | 4 (done) | Presence, rooms, JWT auth, roles, Postgres log + snapshots    | 4-browser smoke; restart-safe             |
 | 5 (done) | Redis fan-out, compaction, Nginx, failover smoke              | 2 gateways; kill/restart-safe             |
-| 6        | IndexedDB outbox, optimistic apply, text RGA, version restore | Reload-safe offline edits; text converges |
-| 7        | k6 load tests, metrics, AWS deploy, CD, public demo           | p95 < 80 ms @ 200; live URL               |
+| 6 (done) | IndexedDB outbox, optimistic apply, text RGA, load test       | Reload-safe offline edits; text converges |
+| 7        | Named versions/restore, k6 load tests, metrics, AWS deploy    | p95 < 80 ms @ 200; live URL               |

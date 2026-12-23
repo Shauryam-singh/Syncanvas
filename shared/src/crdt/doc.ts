@@ -5,10 +5,20 @@ import {
   type SceneObject,
   type SceneObjectType,
 } from '../object.js';
-import type { HlcTimestamp, OpEnvelope } from '../operations.js';
+import type { EditTextOp, HlcTimestamp, OpEnvelope } from '../operations.js';
 import type { SceneState } from '../scene.js';
 import { latestStamp, mergeRegisters, type Register, type Stamp } from './register.js';
 import { mergeOrderEntry, orderOf, type OrderEntry } from './rga.js';
+import {
+  emptyTextRga,
+  insertText,
+  mergeTextDelete,
+  projectText,
+  projectTextChars,
+  textRgaFingerprint,
+  type TextChar,
+  type TextRga,
+} from './textRga.js';
 
 /**
  * One object in the document.
@@ -39,6 +49,8 @@ export interface SceneDoc {
   readonly objects: ReadonlyMap<string, ObjectRecord>;
   /** Every object's current placement in the z-order RGA. */
   readonly order: ReadonlyMap<string, OrderEntry>;
+  /** Per-character text RGA for text objects. */
+  readonly texts: ReadonlyMap<string, TextRga>;
   /** Ids of every operation merged so far — the idempotence guard. */
   readonly seen: ReadonlySet<string>;
 }
@@ -46,7 +58,7 @@ export interface SceneDoc {
 const NO_PROPS: ReadonlyMap<MutableProp, Register<SceneObject[MutableProp]>> = new Map();
 
 export function emptyDoc(): SceneDoc {
-  return { objects: new Map(), order: new Map(), seen: new Set() };
+  return { objects: new Map(), order: new Map(), texts: new Map(), seen: new Set() };
 }
 
 /**
@@ -134,14 +146,19 @@ export function mergeEnvelope(doc: SceneDoc, envelope: OpEnvelope): SceneDoc {
       };
       break;
     case 'editText':
-      // Reserved: text is a per-character RGA in the next iteration. The op is
-      // acknowledged and remembered, but it does not change the document yet.
+      next = mergeEditText(next, envelope.op.objectId, envelope.op, envelope.id, stamp);
       break;
   }
 
   const seen = new Set(next.seen);
   seen.add(envelope.id);
   return { ...next, seen };
+}
+
+/** Visible characters (with their stable ids) of a text object, if it has an RGA. */
+export function textCharsOf(doc: SceneDoc, objectId: string): TextChar[] {
+  const rga = doc.texts.get(objectId);
+  return rga ? projectTextChars(rga) : [];
 }
 
 /** Merges a batch. Order within the batch is irrelevant. */
@@ -183,7 +200,11 @@ function mergeCreate(doc: SceneDoc, object: SceneObject, stamp: Stamp): SceneDoc
     origin: { kind: 'top' },
     ...stamp,
   });
-  return { ...doc, objects, order };
+  const texts =
+    object.type === 'text' && object.text !== undefined
+      ? replaceText(doc.texts, object.id, object.text, stamp)
+      : doc.texts;
+  return { ...doc, objects, order, texts };
 }
 
 function mergeBirth(
@@ -216,17 +237,70 @@ function mergeSetProp(
   const existing = doc.objects.get(objectId);
   const candidate: Register<SceneObject[MutableProp]> = { value, ...stamp };
   const current = existing?.props.get(prop);
-  if (current && mergeRegisters(current, candidate) === current) return doc;
+  const texts =
+    prop === 'text' && typeof value === 'string'
+      ? replaceText(doc.texts, objectId, value, stamp)
+      : doc.texts;
+  if (current && mergeRegisters(current, candidate) === current && texts === doc.texts) {
+    return doc;
+  }
 
   const props = new Map(existing?.props ?? NO_PROPS);
-  props.set(prop, candidate);
+  if (!current || mergeRegisters(current, candidate) !== current) {
+    props.set(prop, candidate);
+  }
   const record: ObjectRecord = existing
     ? { ...existing, props }
     : { id: objectId, birth: null, death: null, props };
 
   const objects = new Map(doc.objects);
   objects.set(objectId, record);
-  return { ...doc, objects };
+  return { ...doc, objects, texts };
+}
+
+function replaceText(
+  texts: ReadonlyMap<string, TextRga>,
+  objectId: string,
+  value: string,
+  stamp: Stamp,
+): ReadonlyMap<string, TextRga> {
+  let rga = texts.get(objectId) ?? emptyTextRga();
+  rga = mergeTextDelete(rga, { afterCharId: null, replace: true, ...stamp });
+  rga = insertText(rga, stamp.opId, null, value, stamp);
+  const next = new Map(texts);
+  next.set(objectId, rga);
+  return next;
+}
+
+function mergeEditText(
+  doc: SceneDoc,
+  objectId: string,
+  op: EditTextOp,
+  opId: string,
+  stamp: Stamp,
+): SceneDoc {
+  const hasDelete =
+    op.replace === true ||
+    (op.deleteIds !== undefined && op.deleteIds.length > 0) ||
+    (op.deleteCount !== undefined && op.deleteCount > 0);
+  if (!hasDelete && !op.insert) return doc;
+
+  let rga = doc.texts.get(objectId) ?? emptyTextRga();
+  if (hasDelete) {
+    rga = mergeTextDelete(rga, {
+      afterCharId: op.afterCharId,
+      deleteIds: op.deleteIds,
+      deleteCount: op.deleteCount,
+      replace: op.replace,
+      ...stamp,
+    });
+  }
+  if (op.insert) {
+    rga = insertText(rga, opId, op.afterCharId, op.insert, stamp);
+  }
+  const texts = new Map(doc.texts);
+  texts.set(objectId, rga);
+  return { ...doc, texts };
 }
 
 /**
@@ -242,7 +316,7 @@ export function toSceneState(doc: SceneDoc): SceneState {
   const objects = new Map<string, SceneObject>();
   order.forEach((objectId, index) => {
     const record = doc.objects.get(objectId);
-    if (record) objects.set(objectId, toSceneObject(record, index));
+    if (record) objects.set(objectId, toSceneObject(record, index, doc.texts.get(objectId)));
   });
 
   const tombstones = new Set<string>();
@@ -253,7 +327,11 @@ export function toSceneState(doc: SceneDoc): SceneState {
   return { objects, order, tombstones };
 }
 
-function toSceneObject(record: ObjectRecord, zIndex: number): SceneObject {
+function toSceneObject(
+  record: ObjectRecord,
+  zIndex: number,
+  textRga: TextRga | undefined,
+): SceneObject {
   const read = <T extends string | number>(prop: MutableProp, fallback: T): T => {
     const register = record.props.get(prop);
     return register && register.value !== undefined ? (register.value as T) : fallback;
@@ -270,7 +348,9 @@ function toSceneObject(record: ObjectRecord, zIndex: number): SceneObject {
     fill: read('fill', DEFAULT_SCENE_OBJECT.fill),
     zIndex,
   };
-  if (object.type === 'text') object.text = read('text', '');
+  if (object.type === 'text') {
+    object.text = textRga && textRga.inserts.size > 0 ? projectText(textRga) : read('text', '');
+  }
   return object;
 }
 
@@ -294,7 +374,10 @@ export function docFingerprint(doc: SceneDoc): string {
   const order = [...doc.order.values()]
     .sort((a, b) => (a.objectId < b.objectId ? -1 : a.objectId > b.objectId ? 1 : 0))
     .map((entry) => [entry.objectId, entry.origin, stampParts(entry)]);
-  return JSON.stringify({ objects, order });
+  const texts = [...doc.texts.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([objectId, rga]) => [objectId, textRgaFingerprint(rga)]);
+  return JSON.stringify({ objects, order, texts });
 }
 
 function stampParts(stamp: Stamp | null): unknown {

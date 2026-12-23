@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { useSceneStore } from '../store/sceneStore';
 import { signInGuest } from './api';
+import { createIndexedDbOutbox } from './outbox';
 import { clearSession, loadSession, saveSession, setActiveSession } from './session';
 import { SyncClient } from './syncClient';
 
@@ -141,6 +142,9 @@ export function useSync(config?: SyncConfig): void {
         roomId,
         token: session.token,
         invite,
+        userId: session.user.id,
+        outbox: createIndexedDbOutbox() ?? undefined,
+        outboxScope: `${server}|${roomId}|${session.user.id}`,
         onConnection: (connection) => {
           useSceneStore.getState().setConnection(connection);
         },
@@ -149,6 +153,12 @@ export function useSync(config?: SyncConfig): void {
         },
         onOps: (envelopes, meta) => {
           useSceneStore.getState().applyServerOps(envelopes, meta);
+        },
+        onHydrate: (envelopes) => {
+          useSceneStore.getState().applyHydratedOps(envelopes);
+        },
+        onRejected: (envelopes) => {
+          useSceneStore.getState().rejectOps(envelopes);
         },
         onPeers: (peers) => {
           useSceneStore.getState().setPeers(peers);
@@ -182,9 +192,14 @@ export function useSync(config?: SyncConfig): void {
         },
       });
 
+      // Hydrate before accepting edits so offline operations are restored in
+      // their original order and never stamped behind new ones.
+      await client.hydrate();
+      if (disposed) return;
+
       // Once a client exists, local edits are queued in its outbox even while
       // the socket is reconnecting — they are re-sent on the next join.
-      useSceneStore.getState().setOpSender((ops, meta) => client?.sendOps(ops, meta));
+      useSceneStore.getState().setOpSender((ops, meta) => client?.sendOps(ops, meta) ?? []);
 
       unsubscribe = useSceneStore.subscribe((state, previous) => {
         if (state.selection === previous.selection) return;
