@@ -21,7 +21,6 @@ export function App() {
           <div className="app-header__title">
             <div className="app-header__heading">
               <h1>Syncanvas</h1>
-              <span className="badge">Stage 4 · presence · rooms · auth</span>
             </div>
             <p>
               <strong>{roomName}</strong> · real-time collaborative scene editor
