@@ -11,9 +11,11 @@ import {
   newId,
   type DocumentRecord,
   type DocumentSummary,
+  type DocumentVersion,
   type SnapshotRecord,
   type Store,
   type User,
+  type UserWithPassword,
 } from './types.js';
 
 interface UserRow {
@@ -128,6 +130,23 @@ export class PostgresStore implements Store {
     return toUser(row);
   }
 
+  async createUserWithPassword(input: {
+    displayName: string;
+    email: string;
+    passwordHash: string;
+  }): Promise<User> {
+    const id = newId('user');
+    const name = input.displayName.trim().slice(0, 40) || 'User';
+    const result = await this.pool.query<UserRow>(
+      `INSERT INTO users (id, display_name, email, password_hash) VALUES ($1, $2, $3, $4)
+       RETURNING id, display_name, created_at`,
+      [id, name, input.email.toLowerCase(), input.passwordHash],
+    );
+    const row = result.rows[0];
+    if (!row) throw new Error('Postgres did not return the created user');
+    return toUser(row);
+  }
+
   async user(id: string): Promise<User | null> {
     const result = await this.pool.query<UserRow>(
       'SELECT id, display_name, created_at FROM users WHERE id = $1',
@@ -135,6 +154,18 @@ export class PostgresStore implements Store {
     );
     const row = result.rows[0];
     return row ? toUser(row) : null;
+  }
+
+  async userByEmail(email: string): Promise<UserWithPassword | null> {
+    const result = await this.pool.query<
+      UserRow & { email: string | null; password_hash: string | null }
+    >(
+      'SELECT id, display_name, created_at, email, password_hash FROM users WHERE lower(email) = lower($1) LIMIT 1',
+      [email],
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    return { ...toUser(row), email: row.email ?? null, passwordHash: row.password_hash ?? null };
   }
 
   async renameUser(id: string, displayName: string): Promise<User | null> {
@@ -145,6 +176,16 @@ export class PostgresStore implements Store {
        WHERE id = $1
        RETURNING id, display_name, created_at`,
       [id, name],
+    );
+    const row = result.rows[0];
+    return row ? toUser(row) : null;
+  }
+
+  async setUserPassword(userId: string, email: string, passwordHash: string): Promise<User | null> {
+    const result = await this.pool.query<UserRow>(
+      `UPDATE users SET email = $2, password_hash = $3 WHERE id = $1
+       RETURNING id, display_name, created_at`,
+      [userId, email.toLowerCase(), passwordHash],
     );
     const row = result.rows[0];
     return row ? toUser(row) : null;
@@ -316,5 +357,112 @@ export class PostgresStore implements Store {
       [documentId, throughSeq],
     );
     return result.rowCount ?? 0;
+  }
+
+  async createDocumentVersion(input: {
+    documentId: string;
+    name: string;
+    authorId: string;
+    seq: number;
+    doc: SerializedDoc;
+  }): Promise<DocumentVersion> {
+    const id = newId('ver');
+    const name = input.name.trim().slice(0, 80) || 'Version';
+    const result = await this.pool.query<{
+      id: string;
+      document_id: string;
+      name: string;
+      author_id: string;
+      author_name: string;
+      seq: number | string;
+      state: { doc: SerializedDoc };
+      created_at: string;
+    }>(
+      `WITH inserted AS (
+         INSERT INTO versions (id, document_id, name, author_id, seq, state)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+         RETURNING id, document_id, name, author_id, seq, state, created_at
+       )
+       SELECT inserted.*, users.display_name AS author_name
+         FROM inserted JOIN users ON users.id = inserted.author_id`,
+      [id, input.documentId, name, input.authorId, input.seq, JSON.stringify({ doc: input.doc })],
+    );
+    const row = result.rows[0]!;
+    return {
+      id: row.id,
+      documentId: row.document_id,
+      name: row.name,
+      authorId: row.author_id,
+      authorName: row.author_name,
+      seq: Number(row.seq),
+      doc: row.state.doc,
+      createdAt: new Date(row.created_at as unknown as string),
+    };
+  }
+
+  async listVersions(documentId: string): Promise<DocumentVersion[]> {
+    const result = await this.pool.query<{
+      id: string;
+      document_id: string;
+      name: string;
+      author_id: string;
+      author_name: string;
+      seq: number | string;
+      state: { doc: SerializedDoc };
+      created_at: string;
+    }>(
+      `SELECT v.id, v.document_id, v.name, v.author_id, u.display_name AS author_name, v.seq, v.state, v.created_at
+         FROM versions v JOIN users u ON u.id = v.author_id
+        WHERE v.document_id = $1 ORDER BY v.created_at DESC, v.id DESC`,
+      [documentId],
+    );
+    return result.rows.map((row) => ({
+      id: row.id,
+      documentId: row.document_id,
+      name: row.name,
+      authorId: row.author_id,
+      authorName: row.author_name,
+      seq: Number(row.seq),
+      doc: row.state.doc,
+      createdAt: new Date(row.created_at as unknown as string),
+    }));
+  }
+
+  async version(documentId: string, versionId: string): Promise<DocumentVersion | null> {
+    const result = await this.pool.query<{
+      id: string;
+      document_id: string;
+      name: string;
+      author_id: string;
+      author_name: string;
+      seq: number | string;
+      state: { doc: SerializedDoc } | null;
+      created_at: string;
+    }>(
+      `SELECT v.id, v.document_id, v.name, v.author_id, u.display_name AS author_name, v.seq, v.state, v.created_at
+         FROM versions v JOIN users u ON u.id = v.author_id
+        WHERE v.document_id = $1 AND v.id = $2 LIMIT 1`,
+      [documentId, versionId],
+    );
+    const row = result.rows[0];
+    if (!row || !isSerializedDoc(row.state?.doc)) return null;
+    return {
+      id: row.id,
+      documentId: row.document_id,
+      name: row.name,
+      authorId: row.author_id,
+      authorName: row.author_name,
+      seq: Number(row.seq),
+      doc: row.state.doc,
+      createdAt: new Date(row.created_at as unknown as string),
+    };
+  }
+
+  async deleteVersion(documentId: string, versionId: string): Promise<boolean> {
+    const result = await this.pool.query(
+      'DELETE FROM versions WHERE document_id = $1 AND id = $2',
+      [documentId, versionId],
+    );
+    return (result.rowCount ?? 0) > 0;
   }
 }

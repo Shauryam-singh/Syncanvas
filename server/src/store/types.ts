@@ -20,6 +20,22 @@ export interface DocumentSummary {
   role: RoomRole;
 }
 
+export interface DocumentVersion {
+  id: string;
+  documentId: string;
+  name: string;
+  authorId: string;
+  authorName: string;
+  seq: number;
+  doc: SerializedDoc;
+  createdAt: Date;
+}
+
+export interface UserWithPassword extends User {
+  email: string | null;
+  passwordHash: string | null;
+}
+
 export interface SnapshotRecord {
   seq: number;
   /** The full CRDT document, including tombstones, registers and seen ids. */
@@ -37,9 +53,16 @@ export interface Store {
   readonly kind: 'memory' | 'postgres';
 
   createUser(displayName: string): Promise<User>;
+  createUserWithPassword(input: {
+    displayName: string;
+    email: string;
+    passwordHash: string;
+  }): Promise<User>;
   user(id: string): Promise<User | null>;
+  userByEmail(email: string): Promise<UserWithPassword | null>;
   /** Renames a guest. Returns `null` when the user no longer exists. */
   renameUser(id: string, displayName: string): Promise<User | null>;
+  setUserPassword(userId: string, email: string, passwordHash: string): Promise<User | null>;
 
   createDocument(input: { id: string; name: string; ownerId: string }): Promise<DocumentRecord>;
   document(id: string): Promise<DocumentRecord | null>;
@@ -69,6 +92,17 @@ export interface Store {
    * deleting the operations they subsume is what keeps the log bounded.
    */
   compactOperations(documentId: string, throughSeq: number): Promise<number>;
+
+  createDocumentVersion(input: {
+    documentId: string;
+    name: string;
+    authorId: string;
+    seq: number;
+    doc: SerializedDoc;
+  }): Promise<DocumentVersion>;
+  listVersions(documentId: string): Promise<DocumentVersion[]>;
+  version(documentId: string, versionId: string): Promise<DocumentVersion | null>;
+  deleteVersion(documentId: string, versionId: string): Promise<boolean>;
 
   close(): Promise<void>;
 }

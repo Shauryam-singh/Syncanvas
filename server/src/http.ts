@@ -1,3 +1,4 @@
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   ApiErrorBody,
@@ -24,6 +25,8 @@ export interface ApiOptions {
   /** Reported by `/healthz` so a scaled deployment is observable. */
   busKind?: 'redis' | 'memory' | null;
   instanceId?: string;
+  draining?: () => boolean;
+  metrics?: () => string;
   logger?: Pick<Console, 'error'>;
 }
 
@@ -37,7 +40,33 @@ class HttpError extends Error {
   }
 }
 
-const BODY_LIMIT_BYTES = 64 * 1024;
+const BODY_LIMIT_BYTES = 256 * 1024;
+
+function normalizeEmail(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const email = value.trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+function normalizePassword(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  return value.length >= 8 && value.length <= 200 ? value : null;
+}
+
+function hashPassword(password: string): string {
+  const salt = randomBytes(16).toString('hex');
+  const hash = scryptSync(password, salt, 64).toString('hex');
+  return `scrypt$${salt}$${hash}`;
+}
+
+function verifyPassword(password: string, stored: string | null): boolean {
+  if (!stored) return false;
+  const [scheme, salt, hashHex] = stored.split('$');
+  if (scheme !== 'scrypt' || !salt || !hashHex) return false;
+  const actual = Buffer.from(hashHex, 'hex');
+  const expected = scryptSync(password, salt, actual.length);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 
 function corsHeaders(origin: string): Record<string, string> {
   return {
@@ -149,17 +178,84 @@ export function createApiHandler(
     return { editor: editor.token, viewer: viewer.token };
   }
 
-  async function guest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const body = await readJson(req);
-    const requested = typeof body.displayName === 'string' ? body.displayName : 'Guest';
-    const user = await store.createUser(requested);
+  function sessionResponse(user: User): SessionResponse {
     const session = signAccessToken(user, config.jwtSecret, config.jwtTtlSeconds);
-    const response: SessionResponse = {
+    return {
       token: session.token,
       user: { id: user.id, displayName: user.displayName },
       expiresAt: session.expiresAt,
     };
-    sendJson(res, 200, response, origin);
+  }
+
+  async function guest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    const requested = typeof body.displayName === 'string' ? body.displayName : 'Guest';
+    const user = await store.createUser(requested);
+    sendJson(res, 200, sessionResponse(user), origin);
+  }
+
+  async function register(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    const email = normalizeEmail(body.email);
+    const password = normalizePassword(body.password);
+    const displayName =
+      typeof body.displayName === 'string' ? body.displayName : (email?.split('@')[0] ?? 'User');
+    if (!email || !password)
+      throw new HttpError(
+        400,
+        'invalid_request',
+        'Email and a password of at least 8 characters are required.',
+      );
+    const existing = await store.userByEmail(email);
+    if (existing)
+      throw new HttpError(409, 'invalid_request', 'An account with that email already exists.');
+    const user = await store.createUserWithPassword({
+      displayName,
+      email,
+      passwordHash: hashPassword(password),
+    });
+    sendJson(res, 201, sessionResponse(user), origin);
+  }
+
+  async function login(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readJson(req);
+    const email = normalizeEmail(body.email);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!email || !password)
+      throw new HttpError(400, 'invalid_request', 'Email and password are required.');
+    const existing = await store.userByEmail(email);
+    if (!existing || !verifyPassword(password, existing.passwordHash)) {
+      throw new HttpError(401, 'unauthorized', 'Email or password is incorrect.');
+    }
+    sendJson(
+      res,
+      200,
+      sessionResponse({
+        id: existing.id,
+        displayName: existing.displayName,
+        createdAt: existing.createdAt,
+      }),
+      origin,
+    );
+  }
+
+  async function linkAccount(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const user = await requireUser(req);
+    const body = await readJson(req);
+    const email = normalizeEmail(body.email);
+    const password = normalizePassword(body.password);
+    if (!email || !password)
+      throw new HttpError(
+        400,
+        'invalid_request',
+        'Email and a password of at least 8 characters are required.',
+      );
+    const existing = await store.userByEmail(email);
+    if (existing && existing.id !== user.id)
+      throw new HttpError(409, 'invalid_request', 'That email is already in use.');
+    const updated = await store.setUserPassword(user.id, email, hashPassword(password));
+    if (!updated) throw new HttpError(401, 'unauthorized', 'That account no longer exists.');
+    sendJson(res, 200, sessionResponse(updated), origin);
   }
 
   async function updateProfile(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -283,6 +379,18 @@ export function createApiHandler(
 
     if (method === 'POST' && segments[1] === 'auth' && segments[2] === 'guest') {
       await guest(req, res);
+      return;
+    }
+    if (method === 'POST' && segments[1] === 'auth' && segments[2] === 'register') {
+      await register(req, res);
+      return;
+    }
+    if (method === 'POST' && segments[1] === 'auth' && segments[2] === 'login') {
+      await login(req, res);
+      return;
+    }
+    if (method === 'POST' && segments[1] === 'auth' && segments[2] === 'link') {
+      await linkAccount(req, res);
       return;
     }
 

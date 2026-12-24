@@ -57,3 +57,22 @@ CREATE TABLE IF NOT EXISTS snapshots (
 
 CREATE INDEX IF NOT EXISTS snapshots_document_seq_idx
   ON snapshots (document_id, seq DESC, id DESC);
+
+-- Named versions (stage 6): a user-tagged snapshot that is never compacted away.
+CREATE TABLE IF NOT EXISTS versions (
+  id          text PRIMARY KEY,
+  document_id text NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  name        text NOT NULL,
+  author_id   text NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  seq         bigint NOT NULL,
+  state       jsonb NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS versions_document_created_idx
+  ON versions (document_id, created_at DESC);
+
+-- Durable identity (stage 7). Guests still exist with password_hash = NULL.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash text;
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique_idx ON users ((lower(email))) WHERE email IS NOT NULL;

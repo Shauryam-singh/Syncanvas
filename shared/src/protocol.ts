@@ -1,3 +1,4 @@
+import { isSerializedDoc, type SerializedDoc } from './crdt/serialize.js';
 import { isMutableProp, type SceneObject } from './object.js';
 import type { Op, OpEnvelope } from './operations.js';
 
@@ -46,8 +47,16 @@ export type ServerMessage =
       snapshotSeq: number;
       peers: PeerPresence[];
     }
-  /** Full or partial state: baseline snapshot plus ops after `snapshotSeq`. */
-  | { t: 'state'; roomId: string; snapshotSeq: number; objects: SceneObject[]; ops: OpEnvelope[] }
+  /** Full or partial state: baseline CRDT document plus ops after `snapshotSeq`. */
+  | {
+      t: 'state';
+      roomId: string;
+      snapshotSeq: number;
+      objects: SceneObject[];
+      /** Full CRDT transfer (registers, tombstones, RGA order, seen ids). */
+      doc?: SerializedDoc;
+      ops: OpEnvelope[];
+    }
   /** Remote edits, broadcast to the whole room — the author included. */
   | { t: 'ops'; roomId: string; seq: number; ops: OpEnvelope[] }
   | { t: 'ack'; roomId: string; opIds: string[]; seq: number }
@@ -245,7 +254,8 @@ export function isServerMessage(value: unknown): value is ServerMessage {
       const objects = asArray(value.objects);
       if (!objects || !objects.every(isSceneObject)) return false;
       const ops = asArray(value.ops);
-      return ops !== undefined && ops.every(isOpEnvelope);
+      if (ops === undefined || !ops.every(isOpEnvelope)) return false;
+      return value.doc === undefined || isSerializedDoc(value.doc);
     }
     case 'ops': {
       if (typeof value.roomId !== 'string') return false;

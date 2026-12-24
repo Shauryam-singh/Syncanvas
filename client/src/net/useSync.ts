@@ -148,8 +148,8 @@ export function useSync(config?: SyncConfig): void {
         onConnection: (connection) => {
           useSceneStore.getState().setConnection(connection);
         },
-        onState: ({ objects }) => {
-          useSceneStore.getState().loadScene(objects);
+        onState: ({ objects, doc }) => {
+          useSceneStore.getState().loadScene(objects, doc);
         },
         onOps: (envelopes, meta) => {
           useSceneStore.getState().applyServerOps(envelopes, meta);

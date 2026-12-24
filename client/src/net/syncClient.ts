@@ -12,6 +12,7 @@ import {
   type Point,
   type RoomRole,
   type SceneObject,
+  type SerializedDoc,
 } from '@syncanvas/shared';
 import type { OutboxStore, StoredOutboxEntry } from './outbox';
 
@@ -52,7 +53,7 @@ export interface SyncClientOptions {
   /** Injected in tests; defaults to the browser's WebSocket. */
   createSocket?: (url: string) => WebSocket;
   onConnection?: (state: ConnectionState) => void;
-  onState?: (payload: { objects: SceneObject[]; snapshotSeq: number }) => void;
+  onState?: (payload: { objects: SceneObject[]; snapshotSeq: number; doc?: SerializedDoc }) => void;
   /** Broadcast operations, with the stamps the CRDT merge needs. */
   onOps?: (envelopes: OpEnvelope[], meta: OpsMeta) => void;
   /** Locally queued envelopes (hydrated or still unacknowledged) to apply optimistically. */
@@ -494,6 +495,7 @@ export class SyncClient {
         this.options.onState?.({
           objects: message.objects,
           snapshotSeq: message.snapshotSeq,
+          doc: message.doc,
         });
         if (this.outbox.size > 0) {
           this.options.onHydrate?.([...this.outbox.values()].map((entry) => entry.envelope));

@@ -211,3 +211,41 @@ function materializeZIndex(
   });
   return result;
 }
+
+/** Computes operations that transform `from` into `to` (by object id). */
+export function diffSceneStates(from: SceneState, to: SceneState): Op[] {
+  const ops: Op[] = [];
+  for (const id of from.order) {
+    if (!to.objects.has(id)) ops.push({ kind: 'deleteObject', objectId: id });
+  }
+  for (const id of to.order) {
+    const next = to.objects.get(id);
+    if (!next) continue;
+    const prev = from.objects.get(id);
+    if (!prev) {
+      ops.push({ kind: 'createObject', object: next });
+      continue;
+    }
+    const props: (keyof SceneObject)[] = ['x', 'y', 'w', 'h', 'rotation', 'fill', 'text'];
+    for (const prop of props) {
+      const before = prev[prop];
+      const after = next[prop];
+      if (before !== after && after !== undefined) {
+        ops.push({ kind: 'setProp', objectId: id, prop: prop as never, value: after as never });
+      }
+    }
+  }
+  const commonTarget = to.order.filter((id) => to.objects.has(id));
+  const commonFrom = from.order.filter((id) => to.objects.has(id));
+  const sameOrder =
+    commonTarget.length === commonFrom.length &&
+    commonTarget.every((id, i) => id === commonFrom[i]);
+  if (!sameOrder) {
+    let afterId: string | null = null;
+    for (const id of commonTarget) {
+      ops.push({ kind: 'insertZOrder', objectId: id, afterId });
+      afterId = id;
+    }
+  }
+  return ops;
+}

@@ -29,7 +29,6 @@ gateway restores the room from Postgres.
 | 5     | Redis fan-out, snapshot compaction, 2+ gateways  | ✅     |
 | 6     | Offline outbox, optimistic apply, text RGA, load | ✅     |
 
-
 ## How it works
 
 ```

@@ -3,6 +3,7 @@ import type { Server as HttpServer } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   parseClientMessage,
+  serializeDoc,
   type ClientMessage,
   type OpEnvelope,
   type RoomRole,
@@ -132,12 +133,14 @@ export function createGateway(
   }
 
   function sendState(client: Client, roomId: string): void {
+    const room = registry.ensureRoom(roomId);
     const snapshot = registry.snapshot(roomId);
     send(client, {
       t: 'state',
       roomId,
       snapshotSeq: snapshot.snapshotSeq,
       objects: snapshot.objects,
+      doc: serializeDoc(room.doc),
       ops: [],
     });
   }

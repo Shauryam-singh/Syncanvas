@@ -5,6 +5,7 @@ import {
   createHlc,
   createInitialScene,
   createSceneObject,
+  deserializeDoc,
   getObjectsInOrder,
   invertOp,
   diffTextOps,
@@ -27,6 +28,7 @@ import {
   type SceneObject,
   type SceneObjectType,
   type SceneState,
+  type SerializedDoc,
 } from '@syncanvas/shared';
 import type { ConnectionState } from '../net/syncClient';
 
@@ -176,7 +178,7 @@ export interface SceneStore {
   updateText: (id: string, text: string) => void;
   deleteSelected: () => void;
   reorderSelection: (action: 'front' | 'forward' | 'backward' | 'back') => void;
-  loadScene: (objects: SceneObject[]) => void;
+  loadScene: (objects: SceneObject[], doc?: SerializedDoc) => void;
 
   beginMove: (objectIds: string[], pointer: Point) => void;
   beginResize: (
@@ -495,8 +497,8 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     get().dispatch(ops);
   },
 
-  loadScene: (objects) => {
-    const doc = createDoc(objects);
+  loadScene: (objects, serializedDoc) => {
+    const doc = serializedDoc ? deserializeDoc(serializedDoc) : createDoc(objects);
     set({
       doc,
       baseDoc: doc,
